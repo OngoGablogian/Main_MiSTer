@@ -1299,6 +1299,119 @@ static const char *get_rbf(const char *xml, int arcade)
 	return lastfound[0] ? rbfname : NULL;
 }
 
+// ---- MGL -> MRA redirect -------------------------------------------------------------------------------------
+// An MGL may point at an MRA instead of an RBF:
+//   <mistergamedescription><mra>_Arcade/Gauntlet.mra</mra></mistergamedescription>
+// or <mra path="..."/>. The MRA is then loaded exactly as if it was picked from the menu.
+
+static int xml_scan_mra(XMLEvent evt, const XMLNode* node, SXML_CHAR* text, const int n, SAX_Data* sd)
+{
+	static int insidemra = 0;
+	char *mra = (char *)sd->user;
+
+	switch (evt)
+	{
+	case XML_EVENT_START_DOC:
+		insidemra = 0;
+		break;
+
+	case XML_EVENT_START_NODE:
+		if (!strcasecmp(node->tag, "mra") && !mra[0])
+		{
+			insidemra = 1;
+			for (int i = 0; i < node->n_attributes; i++)
+			{
+				if (!strcasecmp(node->attributes[i].name, "path"))
+				{
+					snprintf(mra, kBigTextSize, "%s", node->attributes[i].value);
+					insidemra = 0;
+				}
+			}
+		}
+		break;
+
+	case XML_EVENT_TEXT:
+		if (insidemra)
+		{
+			insidemra = 0;
+			snprintf(mra, kBigTextSize, "%s", text);
+			html2str(mra, NULL); // element text isn't unescaped by the parser (attributes are), e.g. &amp; -> &
+		}
+		break;
+
+	case XML_EVENT_END_NODE:
+		insidemra = 0;
+		break;
+
+	case XML_EVENT_ERROR:
+		printf("XML parse: %s: ERROR %d\n", text, n);
+		break;
+
+	default:
+		break;
+	}
+
+	return true;
+}
+
+// Returns the full path of the MRA an MGL points to, NULL if the MGL has no <mra> entry.
+// *found is set to 0 if the entry exists but the file can't be found.
+static const char *mgl_get_mra(const char *mgl_path, int *found)
+{
+	static char mra[kBigTextSize];
+	static char full[kBigTextSize];
+
+	*found = 0;
+	mra[0] = 0;
+
+	SAX_Callbacks sax;
+	SAX_Callbacks_init(&sax);
+	sax.all_event = xml_scan_mra;
+	XMLDoc_parse_file_SAX(mgl_path, &sax, mra);
+
+	// trim whitespace/newlines around the text
+	char *s = mra;
+	while (*s && isspace((unsigned char)*s)) s++;
+	int len = strlen(s);
+	while (len && isspace((unsigned char)s[len - 1])) s[--len] = 0;
+	if (!len) return NULL;
+	memmove(mra, s, len + 1);
+
+	if (len < 5 || strcasecmp(mra + len - 4, ".mra"))
+	{
+		printf("MGL: <mra> entry is not an .mra file: %s\n", mra);
+		return mra;
+	}
+
+	if (mra[0] == '/')
+	{
+		// absolute path
+		snprintf(full, sizeof(full), "%s", mra);
+		if (FileExists(full, 0)) { *found = 1; return full; }
+	}
+	else
+	{
+		// 1) relative to the SD root, e.g. _Arcade/Gauntlet.mra
+		snprintf(full, sizeof(full), "%s/%s", getRootDir(), mra);
+		if (FileExists(full, 0)) { *found = 1; return full; }
+
+		// 2) relative to the folder the MGL is in
+		snprintf(full, sizeof(full), "%s", mgl_path);
+		char *p = strrchr(full, '/');
+		if (p)
+		{
+			snprintf(p + 1, sizeof(full) - (p + 1 - full), "%s", mra);
+			if (FileExists(full, 0)) { *found = 1; return full; }
+		}
+
+		// 3) relative to _Arcade, e.g. just Gauntlet.mra
+		snprintf(full, sizeof(full), "%s/_Arcade/%s", getRootDir(), mra);
+		if (FileExists(full, 0)) { *found = 1; return full; }
+	}
+
+	return mra;
+}
+
 int xml_load(const char *xml)
 {
 	MenuHide();
@@ -1309,6 +1422,28 @@ int xml_load(const char *xml)
 
 	int len = strlen(xml);
 	int is_arcade = (len > 4) && !strcasecmp(xml + len - 4, ".mra");
+
+	if (!is_arcade && isXmlName(path) == 2)
+	{
+		int found;
+		const char *mra = mgl_get_mra(path, &found);
+		if (mra)
+		{
+			if (!found)
+			{
+				static char msg[kBigTextSize + 32];
+				snprintf(msg, sizeof(msg), "MRA not found:\n%s", mra);
+				printf("MGL %s: %s\n", path, msg);
+				Info(msg, 5000);
+				return 0;
+			}
+
+			printf("MGL %s -> MRA %s\n", path, mra);
+			static char mra_path[kBigTextSize];
+			snprintf(mra_path, sizeof(mra_path), "%s", mra);
+			return xml_load(mra_path);
+		}
+	}
 
 	if (is_arcade) set_arcade_root(path);
 	printf("xml_load [%s]\n", path);
