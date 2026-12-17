@@ -1,0 +1,248 @@
+name: Sync upstream & build MiSTer
+
+# Every hour: builds MiSTer for each new upstream MiSTer-devel/Main_MiSTer commit with this
+# fork's changes on top, using the toolchain image the MiSTer-unstable-nightlies use, and adds
+# each build to a single rolling release (tag: unstable-builds) as
+#   MiSTer_mra-mgl_<upstream commit date>_<upstream commit>
+# It then rebases this fork's branch onto the newest upstream commit.
+#
+# "New" means newer than the most recent upstream commit that already has a build in the
+# release, so several upstream commits pushed close together each get their own build.
+# At most MAX_BUILDS are built per run; any remaining ones are built on the next run.
+#
+# Pushing the rebased branch back needs a token that is allowed to update workflow files
+# (the default GITHUB_TOKEN is not, because the rebased commits include this file).
+# Add a repository secret named SYNC_TOKEN with either:
+#   - a classic PAT with the "repo" and "workflow" scopes, or
+#   - a fine-grained PAT for this repo with Contents: read/write and Workflows: read/write.
+# Without it, the workflow still builds, it just can't push the rebased branch.
+
+on:
+  schedule:
+    - cron: '23 * * * *'        # hourly, at :23
+  push:
+    branches: [master]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild the newest upstream commit even if it already has a build (e.g. after changing the fork)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-and-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/MiSTer-devel/Main_MiSTer.git
+  UPSTREAM_BRANCH: master
+  BRANCH: master
+  DOCKER_IMAGE: theypsilon/gcc-arm:10.2-2020.11
+  RELEASE_TAG: unstable-builds
+  RELEASE_TITLE: MiSTer Unstable MGL Builds
+  ASSET_PREFIX: MiSTer_mra-mgl_
+  MAX_BUILDS: 10                # most builds per run
+  LOOKBACK: 200                 # how far back to look for the last built upstream commit
+  # gh prefers a remote named "upstream" when picking a repo; always target this fork
+  GH_REPO: ${{ github.repository }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  sync-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Fetch upstream
+        id: prep
+        run: |
+          # Upstream has a few files committed with CRLF line endings although its .gitattributes
+          # asks for LF (e.g. lib/miniz/ChangeLog.md). Git then reports them as modified right
+          # after checkout, and rebase/cherry-pick refuse to run. Turn off line-ending conversion
+          # for this checkout so files are compared byte for byte, as committed.
+          echo '* -text' >> .git/info/attributes
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --short
+            echo "::error::Working tree is not clean after checkout."
+            exit 1
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+
+          FORK_HEAD=$(git rev-parse HEAD)
+          FORK_BASE=$(git merge-base HEAD "upstream/$UPSTREAM_BRANCH")
+          echo "Fork commits on top of upstream ${FORK_BASE:0:7}:"
+          git log --oneline "$FORK_BASE..$FORK_HEAD"
+          echo "fork_head=$FORK_HEAD" >> "$GITHUB_OUTPUT"
+          echo "fork_base=$FORK_BASE" >> "$GITHUB_OUTPUT"
+
+      - name: Create the rolling release if needed
+        run: |
+          if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            # tag the default branch as it is on GitHub; the tag never moves afterwards
+            gh release create "$RELEASE_TAG" \
+              --target "$BRANCH" \
+              --title "$RELEASE_TITLE" \
+              --notes "Builds of MiSTer Main with MRA support in MGL files." \
+              --latest
+          fi
+
+      - name: Find upstream commits without a build
+        id: plan
+        env:
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
+        run: |
+          built=$(gh release view "$RELEASE_TAG" --json assets -q '.assets[].name' \
+                  | sed -nE "s/^${ASSET_PREFIX}[0-9]{8}_([0-9a-f]{7})\$/\1/p")
+
+          # walk upstream from newest to oldest until reaching a commit that already has a build
+          : > newest-first.txt
+          found=false
+          for c in $(git rev-list --first-parent -n "$LOOKBACK" "upstream/$UPSTREAM_BRANCH"); do
+            if grep -qxF "${c:0:7}" <<< "$built"; then
+              found=true
+              echo "Last built upstream commit: ${c:0:7}"
+              break
+            fi
+            echo "$c" >> newest-first.txt
+          done
+
+          if [ "$found" != "true" ] && [ -s newest-first.txt ]; then
+            echo "::warning::No build found for any of the last $LOOKBACK upstream commits, so only the newest one is built."
+            head -n 1 newest-first.txt > tmp.txt && mv tmp.txt newest-first.txt
+          fi
+
+          tac newest-first.txt > all.txt
+          total=$(wc -l < all.txt)
+          head -n "$MAX_BUILDS" all.txt > plan.txt
+          if [ "$total" -gt "$MAX_BUILDS" ]; then
+            echo "::notice::$total upstream commits need a build; building the oldest $MAX_BUILDS now, the rest on the next run."
+          fi
+
+          tip=$(git rev-parse "upstream/$UPSTREAM_BRANCH")
+          if [ "$FORCE" = "true" ] && ! grep -qxF "$tip" plan.txt; then
+            echo "$tip" >> plan.txt
+          fi
+
+          echo "Commits to build:"
+          while read -r c; do git log -1 --format='  %h %s' "$c"; done < plan.txt
+          echo "count=$(wc -l < plan.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and upload
+        id: build
+        if: steps.plan.outputs.count != '0'
+        env:
+          FORK_BASE: ${{ steps.prep.outputs.fork_base }}
+          FORK_HEAD: ${{ steps.prep.outputs.fork_head }}
+        run: |
+          mkdir -p out
+          : > uploaded.txt
+          : > failed.txt
+
+          while read -r c; do
+            short=${c:0:7}
+            echo "::group::Build for upstream $short"
+            git checkout -q --detach "$c"
+
+            if ! git cherry-pick "$FORK_BASE..$FORK_HEAD"; then
+              git cherry-pick --abort || true
+              echo "::endgroup::"
+              echo "::warning::This fork's changes don't apply cleanly on upstream $short, so it was skipped."
+              echo "$short (conflict)" >> failed.txt
+              continue
+            fi
+
+            # incremental: make only recompiles what this commit changed (dependencies are tracked)
+            if ! docker run --rm -v "$PWD":/project -w /project "$DOCKER_IMAGE" make; then
+              echo "::endgroup::"
+              echo "::warning::Build failed for upstream $short."
+              echo "$short (build failed)" >> failed.txt
+              continue
+            fi
+
+            date=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d "$c")
+            file="${ASSET_PREFIX}${date}_${short}"
+            cp bin/MiSTer "out/$file"
+            gh release upload "$RELEASE_TAG" "out/$file" --clobber
+            echo "$file $short" >> uploaded.txt
+            echo "::endgroup::"
+            echo "Uploaded $file"
+          done < plan.txt
+
+          git checkout -q "$BRANCH"
+
+          if [ -s uploaded.txt ]; then
+            read -r file short < <(tail -n 1 uploaded.txt)
+            echo "latest_file=$file" >> "$GITHUB_OUTPUT"
+            echo "latest_short=$short" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Rebase branch onto upstream
+        id: rebase
+        run: |
+          git checkout -q "$BRANCH"
+          if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD; then
+            echo "Branch is already on the newest upstream commit."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git rebase "upstream/$UPSTREAM_BRANCH"; then
+            git diff --name-only --diff-filter=U
+            git rebase --abort
+            echo "::error::Rebasing this fork onto the newest upstream commit failed with conflicts. Rebase manually, then push."
+            exit 1
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push rebased branch
+        if: steps.rebase.outputs.changed == 'true'
+        env:
+          HAS_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "::warning::SYNC_TOKEN secret not set, so the rebased branch can't be pushed (see the comment at the top of this workflow)."
+            exit 0
+          fi
+          git push --force-with-lease origin "HEAD:$BRANCH"
+
+      - name: Update release notes
+        if: steps.build.outputs.latest_file != ''
+        env:
+          FILE: ${{ steps.build.outputs.latest_file }}
+          UPSTREAM_SHORT: ${{ steps.build.outputs.latest_short }}
+        run: |
+          {
+            echo "Builds of MiSTer Main with MRA support in MGL files, one for each upstream [MiSTer-devel/Main_MiSTer](https://github.com/MiSTer-devel/Main_MiSTer) commit. Each file is named \`${ASSET_PREFIX}<upstream commit date>_<upstream commit>\`."
+            echo
+            echo "**Latest:** \`$FILE\`, built from upstream [\`${UPSTREAM_SHORT}\`](https://github.com/MiSTer-devel/Main_MiSTer/commit/${UPSTREAM_SHORT}) plus this fork's changes."
+            echo
+            echo "To install, download a build, rename it to \`MiSTer\` and copy it to the root of the SD card (/media/fat/MiSTer), replacing the existing file, then reboot."
+            echo
+            echo "### Fork changes on top of upstream"
+            # escape < > & so e.g. "<mra>" isn't treated as an HTML tag and hidden
+            git log --format='- %s' "upstream/$UPSTREAM_BRANCH..HEAD" \
+              | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+          } > notes.md
+
+          gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file notes.md --latest
+
+      - name: Report skipped builds
+        if: steps.plan.outputs.count != '0'
+        run: |
+          if [ -s failed.txt ]; then
+            echo "::error::Some upstream commits have no build:"
+            cat failed.txt
+            exit 1
+          fi
